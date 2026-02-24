@@ -1,0 +1,7 @@
+# syntax=docker/dockerfile:1
+FROM alpine:latest
+RUN apk add --no-cache bash curl
+WORKDIR /code
+COPY docker-generateconfig/init-env.sh /usr/local/bin/init-env.sh
+RUN chmod +x /usr/local/bin/init-env.sh
+ENTRYPOINT ["/usr/local/bin/init-env.sh"]

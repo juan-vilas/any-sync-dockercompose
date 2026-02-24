@@ -1,0 +1,302 @@
+# Docker Compose for Any-Sync - Optimized for Coolify Deployment
+# This version works without the 'make' command by using environment variables directly
+#
+# Usage in Coolify:
+# 1. Create a new "Docker Compose" project
+# 2. Copy this file as docker-compose.yml
+# 3. Configure the environment variables in Coolify's environment variable tab
+# 4. Deploy
+
+services:
+  # Init container to generate .env file from Coolify environment variables
+  # This replaces the 'make generate_env' command
+  init-env:
+    build:
+      context: .
+      dockerfile: Dockerfile-init-env
+    volumes:
+      - ./:/code:Z
+      - "${STORAGE_DIR:-./storage}:/code/storage:Z"
+
+  # generate configs using the anyconf utility
+  generateconfig-anyconf:
+    restart: "no"
+    depends_on:
+      init-env:
+        condition: service_completed_successfully
+    build:
+      context: .
+      dockerfile: Dockerfile-generateconfig-anyconf
+    volumes:
+      - ./:/code:Z
+      - "${STORAGE_DIR:-./storage}:/code/storage:Z"
+
+  # processing any-sync-* configs
+  generateconfig-processing:
+    restart: "no"
+    depends_on:
+      generateconfig-anyconf:
+        condition: service_completed_successfully
+    build:
+      context: .
+      dockerfile: Dockerfile-generateconfig-processing
+    volumes:
+      - ./:/code:Z
+      - "${STORAGE_DIR:-./storage}:/code/storage:Z"
+
+  mongo-1:
+    depends_on:
+      generateconfig-processing:
+        condition: service_completed_successfully
+    image: "mongo:${MONGO_VERSION:-7.0.28}"
+    restart: unless-stopped
+    command:
+      [
+        "--replSet",
+        "${MONGO_REPLICA_SET:-rs0}",
+        "--port",
+        "${MONGO_1_PORT:-27001}",
+      ]
+    volumes:
+      - "${STORAGE_DIR:-./storage}/mongo-1:/data/db:Z"
+    healthcheck:
+      test: test $$(mongosh --port ${MONGO_1_PORT:-27001} --quiet --eval "try {rs.initiate({_id:'${MONGO_REPLICA_SET:-rs0}',members:[{_id:0,host:\"mongo-1:${MONGO_1_PORT:-27001}\"}]})} catch(e) {rs.status().ok}") -eq 1
+      interval: 10s
+      start_period: 30s
+    ports:
+      - "127.0.0.1:${MONGO_1_PORT:-27001}:${MONGO_1_PORT:-27001}"
+
+  redis:
+    depends_on:
+      generateconfig-processing:
+        condition: service_completed_successfully
+    image: "redis/redis-stack-server:${REDIS_VERSION:-7.2.0-v6}"
+    restart: unless-stopped
+    command:
+      [
+        "redis-server",
+        "--port",
+        "${REDIS_PORT:-6379}",
+        "--dir",
+        "/data/",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "${REDIS_MAXMEMORY:-256mb}",
+        "--maxmemory-policy",
+        "noeviction",
+        "--protected-mode",
+        "no",
+        "--loadmodule",
+        "/opt/redis-stack/lib/redisbloom.so",
+      ]
+    volumes:
+      - "${STORAGE_DIR:-./storage}/redis:/data:Z"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "redis-cli",
+          "--raw",
+          "-p",
+          "${REDIS_PORT:-6379}",
+          "incr",
+          "ping",
+        ]
+      interval: 10s
+      timeout: 30s
+      retries: 3
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:${REDIS_PORT:-6379}"
+
+  minio:
+    image: "minio/minio:${MINIO_VERSION:-RELEASE.2024-07-04T14-25-45Z}"
+    restart: unless-stopped
+    command:
+      [
+        "server",
+        "/data",
+        "--console-address",
+        ":${MINIO_WEB_PORT:-9001}",
+        "--address",
+        ":${MINIO_PORT:-9000}",
+      ]
+    environment:
+      MINIO_ROOT_USER: "${AWS_ACCESS_KEY_ID:-minio_access_key}"
+      MINIO_ROOT_PASSWORD: "${AWS_SECRET_ACCESS_KEY:-minio_secret_key}"
+    volumes:
+      - "${STORAGE_DIR:-./storage}/minio:/data:Z"
+    healthcheck:
+      test: bash -c ':> /dev/tcp/127.0.0.1/${MINIO_PORT:-9000}' || exit 1
+      interval: 5s
+      timeout: 10s
+      retries: 3
+    networks:
+      default:
+        aliases:
+          - "${MINIO_BUCKET:-minio-bucket}.minio"
+    ports:
+      - "127.0.0.1:${EXTERNAL_MINIO_WEB_PORT:-9001}:${MINIO_WEB_PORT:-9001}"
+
+  create-bucket:
+    restart: "no"
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    entrypoint: >
+      /bin/sh -c "
+      until (/usr/bin/mc alias set minio http://minio:${MINIO_PORT:-9000} '${AWS_ACCESS_KEY_ID:-minio_access_key}' '${AWS_SECRET_ACCESS_KEY:-minio_secret_key}') do echo '...waiting...' && sleep 1; done;
+      /usr/bin/mc mb minio/${MINIO_BUCKET:-minio-bucket};
+      exit 0;
+      "
+
+  any-sync-coordinator_bootstrap:
+    image: "ghcr.io/anyproto/any-sync-coordinator:${ANY_SYNC_COORDINATOR_VERSION:-prod}"
+    depends_on:
+      generateconfig-processing:
+        condition: service_completed_successfully
+      mongo-1:
+        condition: service_healthy
+    volumes:
+      - ./etc/any-sync-coordinator:/etc/any-sync-coordinator:Z
+    restart: "no"
+    command:
+      [
+        "/bin/any-sync-confapply",
+        "-c",
+        "/etc/any-sync-coordinator/config.yml",
+        "-n",
+        "/etc/any-sync-coordinator/network.yml",
+        "-e",
+      ]
+
+  any-sync-coordinator:
+    image: "ghcr.io/anyproto/any-sync-coordinator:${ANY_SYNC_COORDINATOR_VERSION:-prod}"
+    depends_on:
+      generateconfig-processing:
+        condition: service_completed_successfully
+      mongo-1:
+        condition: service_healthy
+      any-sync-coordinator_bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "${ANY_SYNC_COORDINATOR_PORT:-1004}:${ANY_SYNC_COORDINATOR_PORT:-1004}"
+      - "${ANY_SYNC_COORDINATOR_QUIC_PORT:-1014}:${ANY_SYNC_COORDINATOR_QUIC_PORT:-1014}/udp"
+      - "${ANY_SYNC_COORDINATOR_METRIC_ADDR:-127.0.0.1:8004}:8000"
+    volumes:
+      - ./etc/any-sync-coordinator:/etc/any-sync-coordinator:Z
+      - "${STORAGE_DIR:-./storage}/networkStore/any-sync-coordinator:/networkStore:Z"
+    deploy:
+      resources:
+        limits:
+          memory: ${ANY_SYNC_DAEMONS_MEMORY_LIMIT:-500M}
+    restart: unless-stopped
+
+  any-sync-filenode:
+    image: "ghcr.io/anyproto/any-sync-filenode:${ANY_SYNC_FILENODE_VERSION:-prod}"
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "${ANY_SYNC_FILENODE_PORT:-1005}:${ANY_SYNC_FILENODE_PORT:-1005}"
+      - "${ANY_SYNC_FILENODE_QUIC_PORT:-1015}:${ANY_SYNC_FILENODE_QUIC_PORT:-1015}/udp"
+      - "${ANY_SYNC_FILENODE_METRIC_ADDR:-127.0.0.1:8005}:8000"
+    volumes:
+      - ./etc/any-sync-filenode:/etc/any-sync-filenode:Z
+      - ./etc/.aws:/root/.aws:ro
+      - "${STORAGE_DIR:-./storage}/networkStore/any-sync-filenode:/networkStore:Z"
+    deploy:
+      resources:
+        limits:
+          memory: ${ANY_SYNC_DAEMONS_MEMORY_LIMIT:-500M}
+    restart: unless-stopped
+
+  any-sync-node-1:
+    image: "ghcr.io/anyproto/any-sync-node:${ANY_SYNC_NODE_VERSION:-prod}"
+    depends_on:
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "${ANY_SYNC_NODE_1_PORT:-1001}:${ANY_SYNC_NODE_1_PORT:-1001}"
+      - "${ANY_SYNC_NODE_1_QUIC_PORT:-1011}:${ANY_SYNC_NODE_1_QUIC_PORT:-1011}/udp"
+      - "${ANY_SYNC_NODE_1_API_SERVER_ADDR:-127.0.0.1:8081}:8080"
+      - "${ANY_SYNC_NODE_1_METRIC_ADDR:-127.0.0.1:8001}:8000"
+    volumes:
+      - ./etc/any-sync-node-1:/etc/any-sync-node:Z
+      - ./etc/.aws:/root/.aws:ro
+      - "${STORAGE_DIR:-./storage}/any-sync-node-1:/storage:Z"
+      - "${STORAGE_DIR:-./storage}/anyStorage/any-sync-node-1:/anyStorage:Z"
+      - "${STORAGE_DIR:-./storage}/networkStore/any-sync-node-1:/networkStore:Z"
+    deploy:
+      resources:
+        limits:
+          memory: ${ANY_SYNC_DAEMONS_MEMORY_LIMIT:-500M}
+    restart: unless-stopped
+
+  any-sync-node-2:
+    image: "ghcr.io/anyproto/any-sync-node:${ANY_SYNC_NODE_VERSION:-prod}"
+    depends_on:
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "${ANY_SYNC_NODE_2_PORT:-1002}:${ANY_SYNC_NODE_2_PORT:-1002}"
+      - "${ANY_SYNC_NODE_2_QUIC_PORT:-1012}:${ANY_SYNC_NODE_2_QUIC_PORT:-1012}/udp"
+      - "${ANY_SYNC_NODE_2_API_SERVER_ADDR:-127.0.0.1:8082}:8080"
+      - "${ANY_SYNC_NODE_2_METRIC_ADDR:-127.0.0.1:8002}:8000"
+    volumes:
+      - ./etc/any-sync-node-2:/etc/any-sync-node:Z
+      - ./etc/.aws:/root/.aws:ro
+      - "${STORAGE_DIR:-./storage}/any-sync-node-2:/storage:Z"
+      - "${STORAGE_DIR:-./storage}/anyStorage/any-sync-node-2:/anyStorage:Z"
+      - "${STORAGE_DIR:-./storage}/networkStore/any-sync-node-2:/networkStore:Z"
+    deploy:
+      resources:
+        limits:
+          memory: ${ANY_SYNC_DAEMONS_MEMORY_LIMIT:-500M}
+    restart: unless-stopped
+
+  any-sync-node-3:
+    image: "ghcr.io/anyproto/any-sync-node:${ANY_SYNC_NODE_VERSION:-prod}"
+    depends_on:
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "${ANY_SYNC_NODE_3_PORT:-1003}:${ANY_SYNC_NODE_3_PORT:-1003}"
+      - "${ANY_SYNC_NODE_3_QUIC_PORT:-1013}:${ANY_SYNC_NODE_3_QUIC_PORT:-1013}/udp"
+      - "${ANY_SYNC_NODE_3_API_SERVER_ADDR:-127.0.0.1:8083}:8080"
+      - "${ANY_SYNC_NODE_3_METRIC_ADDR:-127.0.0.1:8003}:8000"
+    volumes:
+      - ./etc/any-sync-node-3:/etc/any-sync-node:Z
+      - ./etc/.aws:/root/.aws:ro
+      - "${STORAGE_DIR:-./storage}/any-sync-node-3:/storage:Z"
+      - "${STORAGE_DIR:-./storage}/anyStorage/any-sync-node-3:/anyStorage:Z"
+      - "${STORAGE_DIR:-./storage}/networkStore/any-sync-node-3:/networkStore:Z"
+    deploy:
+      resources:
+        limits:
+          memory: ${ANY_SYNC_DAEMONS_MEMORY_LIMIT:-500M}
+    restart: unless-stopped
+
+  any-sync-consensusnode:
+    image: "ghcr.io/anyproto/any-sync-consensusnode:${ANY_SYNC_CONSENSUSNODE_VERSION:-prod}"
+    depends_on:
+      any-sync-coordinator:
+        condition: service_started
+    ports:
+      - "${ANY_SYNC_CONSENSUSNODE_PORT:-1006}:${ANY_SYNC_CONSENSUSNODE_PORT:-1006}"
+      - "${ANY_SYNC_CONSENSUSNODE_QUIC_PORT:-1016}:${ANY_SYNC_CONSENSUSNODE_QUIC_PORT:-1016}/udp"
+      - "${ANY_SYNC_CONSENSUSNODE_METRIC_ADDR:-127.0.0.1:8006}:8000"
+    volumes:
+      - ./etc/any-sync-consensusnode:/etc/any-sync-consensusnode:Z
+      - "${STORAGE_DIR:-./storage}/any-sync-consensusnode:/storage:Z"
+      - "${STORAGE_DIR:-./storage}/networkStore/any-sync-consensusnode:/networkStore:Z"
+    deploy:
+      resources:
+        limits:
+          memory: ${ANY_SYNC_DAEMONS_MEMORY_LIMIT:-500M}
+    restart: unless-stopped
